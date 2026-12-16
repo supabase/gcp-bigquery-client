@@ -4,10 +4,10 @@ use std::{collections::HashMap, fmt};
 use tokio::sync::AcquireError;
 use tonic::{metadata::errors::InvalidMetadataValue, Status};
 
-#[allow(clippy::upper_case_acronyms)]
 /// Typed failures retain the original sources for programmatic inspection.
 /// Use the top-level display for logs. Underlying causes can contain credentials,
 /// request URLs, SQL or values rejected by BigQuery.
+#[allow(clippy::upper_case_acronyms)]
 #[derive(thiserror::Error)]
 pub enum BQError {
     #[error("Invalid service account key ({:?})", .0.kind())]
@@ -89,7 +89,7 @@ pub struct ResponseError {
     pub error: NestedResponseError,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct NestedResponseError {
     pub code: i64,
     #[serde(default)]
@@ -98,6 +98,15 @@ pub struct NestedResponseError {
     pub message: String,
     #[serde(default)]
     pub status: String,
+}
+
+impl fmt::Debug for NestedResponseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NestedResponseError")
+            .field("code", &self.code)
+            .field("error_count", &self.errors.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

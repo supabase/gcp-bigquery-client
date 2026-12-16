@@ -665,7 +665,6 @@ impl<M> AppendRequest<M> {
 ///
 /// Results are returned in completion order. [`Self::request_index`] identifies
 /// the request's original position in the input iterator.
-#[derive(Debug)]
 pub struct AppendResult {
     /// Original index of the corresponding request in the input iterator.
     pub request_index: usize,
@@ -681,6 +680,19 @@ pub struct AppendResult {
     ///
     /// This is zero when the operation did not complete successfully.
     pub successful_bytes_sent: usize,
+}
+
+/// Responses can contain rejected values, stream paths and gRPC metadata.
+impl std::fmt::Debug for AppendResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppendResult")
+            .field("request_index", &self.request_index)
+            .field("response_count", &self.responses.len())
+            .field("success", &self.is_success())
+            .field("total_bytes_sent", &self.total_bytes_sent)
+            .field("successful_bytes_sent", &self.successful_bytes_sent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppendResult {
@@ -2425,6 +2437,22 @@ pub mod test {
         assert_eq!(append_row_errors(&Status::invalid_argument(status.message())), None);
         assert!(!format!("{status:?}").contains("private"));
         assert!(!classify_batch_responses(&[result, Err(Status::unavailable("retry"))]).should_retry);
+    }
+
+    #[test]
+    fn append_result_debug_omits_raw_responses() {
+        let response = AppendRowsResponse {
+            write_stream: "private".into(),
+            row_errors: vec![RowError {
+                message: "private".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let result = AppendResult::new(1, vec![Ok(response), Err(Status::invalid_argument("private"))], 100, 0);
+        let debug = format!("{result:?}");
+        assert!(debug.contains("success: false"));
+        assert!(!debug.contains("private"));
     }
 
     #[test]

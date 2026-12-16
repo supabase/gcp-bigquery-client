@@ -255,6 +255,7 @@ mod response_tests {
                 panic!()
             };
             assert_eq!(error.error.code, 403);
+            assert!(!format!("{error:?}").contains("private"));
             if body.starts_with(b"<") {
                 assert!(!error.error.message.contains("private"));
             }
