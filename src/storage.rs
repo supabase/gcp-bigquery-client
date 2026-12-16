@@ -14,6 +14,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
+    error::Error as _,
     fmt::{Display, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -224,6 +225,21 @@ fn row_error_summary(
     summary
 }
 
+/// Marks a locally summarized rejection, so callers never need to trust a
+/// provider message that happens to look like a summary.
+#[derive(Debug, thiserror::Error)]
+#[error("BigQuery reported {0} row errors")]
+struct ReportedRowErrors(usize);
+
+/// Returns the sanitized summary and reported error count for a rejected append.
+///
+/// Only statuses produced locally from a nonempty `row_errors` list carry this
+/// information. The count may be incomplete if BigQuery truncated the list.
+pub fn append_row_errors(status: &Status) -> Option<(&str, usize)> {
+    let count = status.source()?.downcast_ref::<ReportedRowErrors>()?.0;
+    Some((status.message(), count))
+}
+
 /// Normalizes a single append response message to success or request-level error.
 ///
 /// The Storage Write API models per-request failures in the response `oneof` as `error`.
@@ -237,12 +253,15 @@ fn normalize_append_response(
     match response.response.as_ref() {
         Some(append_rows_response::Response::AppendResult(_)) => Ok(response),
         Some(append_rows_response::Response::Error(status)) => {
-            let message = if response.row_errors.is_empty() {
-                status.message.clone()
-            } else {
-                row_error_summary(&response.row_errors, request_index, wire_request_index, table)
-            };
-            Err(Status::new(Code::from_i32(status.code), message))
+            let code = Code::from_i32(status.code);
+            if response.row_errors.is_empty() {
+                return Err(Status::new(code, status.message.clone()));
+            }
+
+            let message = row_error_summary(&response.row_errors, request_index, wire_request_index, table);
+            let mut rejection = Status::new(code, message);
+            rejection.set_source(Arc::new(ReportedRowErrors(response.row_errors.len())));
+            Err(rejection)
         }
         None => {
             warn!(
@@ -1765,7 +1784,7 @@ pub mod test {
     use crate::model::table_field_schema::TableFieldSchema;
     use crate::model::table_schema::TableSchema;
     use crate::storage::{
-        classify_batch_responses, ensure_non_empty_batch_responses, is_retryable_append_status,
+        append_row_errors, classify_batch_responses, ensure_non_empty_batch_responses, is_retryable_append_status,
         normalize_append_response, row_error_context, should_reset_worker_connection_for_terminal_status,
         AppendByteCounts, AppendRequest, AppendResult, AppendRowsRequestStream, BatchResponseDecision, ColumnMode,
         ColumnType, FieldDescriptor, StorageApi, StreamName, TableDescriptor, MAX_BATCH_SIZE_BYTES,
@@ -2326,6 +2345,8 @@ pub mod test {
              [row_index=7, code=FIELDS_ERROR, reason=invalid_date, field_number=4] \
              [row_index=8, code=FIELDS_ERROR, reason=number_overflow] [row_index=9, code=UNKNOWN]"
         );
+        assert_eq!(append_row_errors(status), Some((status.message(), 4)));
+        assert_eq!(append_row_errors(&Status::invalid_argument(status.message())), None);
         assert!(!format!("{status:?}").contains("private"));
         assert!(!classify_batch_responses(&[result, Err(Status::unavailable("retry"))]).should_retry);
     }
