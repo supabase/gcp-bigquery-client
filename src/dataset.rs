@@ -217,12 +217,12 @@ impl DatasetApi {
         match self.delete(project_id, dataset_id, delete_contents).await {
             Err(BQError::ResponseError { error }) => {
                 if error.error.code != 404 {
-                    warn!("dataset.delete_if_exists: unexpected error: {error:?}");
+                    warn!("dataset.delete_if_exists failed (HTTP {})", error.error.code);
                 }
                 false
             }
-            Err(err) => {
-                warn!("dataset.delete_if_exists: unexpected error: {err:?}");
+            Err(_) => {
+                warn!("dataset.delete_if_exists failed");
                 false
             }
             Ok(_) => true,

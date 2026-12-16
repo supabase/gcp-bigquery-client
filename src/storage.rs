@@ -14,8 +14,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
-    convert::TryInto,
-    fmt::Display,
+    error::Error as _,
+    fmt::{Display, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -26,12 +26,16 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tonic::{
     codec::CompressionEncoding,
+    metadata::MetadataValue,
     transport::{Channel, ClientTlsConfig},
     Code, Request, Status,
 };
 use tracing::{debug, warn};
 
-use crate::google::cloud::bigquery::storage::v1::{GetWriteStreamRequest, ProtoRows, WriteStream, WriteStreamView};
+use crate::google::cloud::bigquery::storage::v1::{
+    storage_error::StorageErrorCode, GetWriteStreamRequest, ProtoRows, StorageError, WriteStream, WriteStreamView,
+};
+use crate::google::rpc::Status as GoogleRpcStatus;
 use crate::{
     auth::Authenticator,
     error::BQError,
@@ -39,7 +43,8 @@ use crate::{
         append_rows_request::{self, MissingValueInterpretation, ProtoData},
         append_rows_response,
         big_query_write_client::BigQueryWriteClient,
-        AppendRowsRequest, AppendRowsResponse, ProtoSchema,
+        row_error::RowErrorCode,
+        AppendRowsRequest, AppendRowsResponse, ProtoSchema, RowError,
     },
     BIG_QUERY_V2_URL,
 };
@@ -94,6 +99,8 @@ const MAX_APPEND_RETRY_ATTEMPTS: u32 = 10;
 const INITIAL_APPEND_RETRY_BACKOFF_MS: u64 = 500;
 /// Maximum retry backoff in milliseconds for retryable append failures.
 const MAX_APPEND_RETRY_BACKOFF_MS: u64 = 60_000;
+/// Bound the error chain even when BigQuery reports every row in a large batch.
+const MAX_REPORTED_ROW_ERRORS: usize = 3;
 
 /// Returns true when a request-level status code should be retried.
 fn is_retryable_append_status(status: &Status) -> bool {
@@ -104,6 +111,8 @@ fn is_retryable_append_status(status: &Status) -> bool {
         | Code::Cancelled
         | Code::DeadlineExceeded
         | Code::ResourceExhausted => true,
+        // A column name can contain a transport or stream-close phrase.
+        _ if append_row_errors(status).is_some() => false,
         Code::Unknown => {
             let message = status.message().to_lowercase();
 
@@ -138,6 +147,7 @@ fn should_reset_worker_connection_for_terminal_status(status: &Status) -> bool {
         | Code::Cancelled
         | Code::DeadlineExceeded
         | Code::Unknown => true,
+        _ if append_row_errors(status).is_some() => false,
         _ => is_retryable_stream_close_message(status.message()),
     }
 }
@@ -149,10 +159,141 @@ struct BatchResponseDecision {
     should_reset_connection: bool,
 }
 
-/// Converts a [`google.rpc.Status`] from in-stream append responses into tonic [`Status`].
-fn status_from_rpc_status(status: &crate::google::rpc::Status) -> Status {
+/// Resolves a field against the writer schema so diagnostics never copy
+/// text from a provider message that may contain rejected values.
+fn row_error_context<'a>(
+    message: &str,
+    table: &'a TableDescriptor,
+) -> (Option<&'static str>, Option<&'a FieldDescriptor>) {
+    // Match only the structural part of known messages. An invalid value
+    // can itself contain a string like "on field name".
+    let (reason, name) = if let Some(rest) = message.strip_prefix("Field value of ") {
+        let Some((name, _)) = rest.split_once(" cannot be ") else {
+            return (None, None);
+        };
+        ("required_field", Some(name))
+    } else if let Some(rest) = message.strip_prefix("Invalid date value on field 'table_schema.") {
+        ("invalid_date", rest.split_once("' error:").map(|(name, _)| name))
+    } else if message.starts_with("syntax error while parsing ") {
+        ("syntax_error", None)
+    } else if message.starts_with("number overflow parsing ") {
+        ("number_overflow", None)
+    } else {
+        let reason = if message.starts_with("Invalid BIGNUMERIC value:") {
+            "invalid_bignumeric"
+        } else if message.starts_with("Invalid NUMERIC value:") {
+            "invalid_numeric"
+        } else if message.starts_with("Timestamp field value is out of range:") {
+            "timestamp_out_of_range"
+        } else {
+            return (None, None);
+        };
+        let name = message
+            .strip_suffix('.')
+            .and_then(|text| text.rsplit_once(" on field "))
+            .map(|(_, name)| name);
+        (reason, name)
+    };
+
+    let field = name.and_then(|name| table.field_descriptors.iter().find(|field| field.name == name));
+    (Some(reason), field)
+}
+
+/// Summarizes an append rejection without exposing the status or row messages.
+/// Row indexes are local to one wire request within a managed append.
+fn row_error_summary(
+    errors: &[RowError],
+    request_index: usize,
+    wire_request_index: usize,
+    table: &TableDescriptor,
+) -> String {
+    let mut summary = format!(
+        "BigQuery rejected append (request_index={request_index}, wire_request_index={wire_request_index}, \
+         reported_row_errors={})",
+        errors.len()
+    );
+    for error in errors.iter().take(MAX_REPORTED_ROW_ERRORS) {
+        let code = RowErrorCode::try_from(error.code).map_or("UNKNOWN", |code| code.as_str_name());
+        let _ = write!(summary, " [row_index={}, code={code}", error.index);
+        let (reason, field) = row_error_context(&error.message, table);
+        if let Some(reason) = reason {
+            let _ = write!(summary, ", reason={reason}");
+        }
+        if let Some(field) = field {
+            let _ = write!(summary, ", field_number={}, column={:?}", field.number, field.name);
+        }
+        summary.push(']');
+    }
+    summary
+}
+
+/// Marks a locally summarized rejection, so callers never need to trust a
+/// provider message that happens to look like a summary.
+#[derive(Debug, thiserror::Error)]
+#[error("BigQuery reported {0} row errors")]
+struct ReportedRowErrors(usize);
+
+/// Returns the sanitized summary and reported error count for a rejected append.
+///
+/// Only statuses produced locally from a nonempty `row_errors` list carry this
+/// information. The count may be incomplete if BigQuery truncated the list.
+pub fn append_row_errors(status: &Status) -> Option<(&str, usize)> {
+    let count = status.source()?.downcast_ref::<ReportedRowErrors>()?.0;
+    Some((status.message(), count))
+}
+
+const STORAGE_ERROR_TYPE: &str = "google.cloud.bigquery.storage.v1.StorageError";
+
+/// Extracts distinct, known Storage Write codes in server order.
+fn known_storage_codes(status: &GoogleRpcStatus) -> Vec<StorageErrorCode> {
+    let mut codes = Vec::new();
+    for code in status
+        .details
+        .iter()
+        .filter(|detail| detail.type_url.rsplit('/').next() == Some(STORAGE_ERROR_TYPE))
+        .filter_map(|detail| StorageError::decode(detail.value.as_slice()).ok())
+        .filter_map(|error| StorageErrorCode::try_from(error.code).ok())
+    {
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes
+}
+
+/// Returns recognized Storage Write codes from a transport or in-stream error.
+/// Free-form messages, entities and unrecognized details are excluded.
+pub fn storage_error_codes(status: &Status) -> Vec<StorageErrorCode> {
+    GoogleRpcStatus::decode(status.details())
+        .map(|rpc| known_storage_codes(&rpc))
+        .unwrap_or_default()
+}
+
+/// Retain typed codes in the same format as gRPC trailers. Rebuilding the
+/// details avoids copying provider messages, entity paths or arbitrary Any data.
+fn append_status(status: &GoogleRpcStatus, message: String) -> Status {
     let code = Code::from_i32(status.code);
-    Status::new(code, status.message.clone())
+    let codes = known_storage_codes(status);
+    if codes.is_empty() {
+        return Status::new(code, message);
+    }
+    let details = codes
+        .into_iter()
+        .map(|code| prost_types::Any {
+            type_url: format!("type.googleapis.com/{STORAGE_ERROR_TYPE}"),
+            value: StorageError {
+                code: code.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        })
+        .collect();
+    let rpc = GoogleRpcStatus {
+        code: status.code,
+        details,
+        ..Default::default()
+    };
+    Status::with_details(code, message, rpc.encode_to_vec().into())
 }
 
 /// Normalizes a single append response message to success or request-level error.
@@ -162,16 +303,25 @@ fn status_from_rpc_status(status: &crate::google::rpc::Status) -> Status {
 fn normalize_append_response(
     response: AppendRowsResponse,
     request_index: usize,
-    stream_name: &str,
+    wire_request_index: usize,
+    table: &TableDescriptor,
 ) -> Result<AppendRowsResponse, Status> {
     match response.response.as_ref() {
         Some(append_rows_response::Response::AppendResult(_)) => Ok(response),
-        Some(append_rows_response::Response::Error(status)) => Err(status_from_rpc_status(status)),
+        Some(append_rows_response::Response::Error(status)) => {
+            if response.row_errors.is_empty() {
+                return Err(append_status(status, status.message.clone()));
+            }
+
+            let message = row_error_summary(&response.row_errors, request_index, wire_request_index, table);
+            let mut rejection = append_status(status, message);
+            rejection.set_source(Arc::new(ReportedRowErrors(response.row_errors.len())));
+            Err(rejection)
+        }
         None => {
             warn!(
                 request_index,
-                stream_name = %stream_name,
-                "append response missing append_result/error outcome"
+                wire_request_index, "append response missing append_result/error outcome"
             );
 
             Err(Status::unavailable(
@@ -238,14 +388,9 @@ fn calculate_append_retry_backoff(attempt: u32) -> Duration {
 fn ensure_non_empty_batch_responses(
     batch_responses: &mut Vec<Result<AppendRowsResponse, Status>>,
     request_index: usize,
-    stream_name: &str,
 ) {
     if batch_responses.is_empty() {
-        warn!(
-            request_index,
-            stream_name = %stream_name,
-            "append response stream ended without responses"
-        );
+        warn!(request_index, "append response stream ended without responses");
 
         batch_responses.push(Err(Status::unavailable(
             "append response stream ended without responses",
@@ -455,7 +600,6 @@ pub struct BigQueryFieldOptions {
 }
 
 /// Internal storage for [`AppendRequest`] data.
-#[derive(Debug)]
 struct AppendRequestInner<M> {
     stream_name: StreamName,
     table_descriptor: TableDescriptor,
@@ -468,8 +612,16 @@ struct AppendRequestInner<M> {
 /// [`StorageApi::append`] accepts one or more requests and processes them
 /// concurrently. Large row collections are split into multiple wire requests.
 /// Cloning is cheap because the request data is stored behind an [`Arc`].
-#[derive(Debug)]
 pub struct AppendRequest<M>(Arc<AppendRequestInner<M>>);
+
+impl<M> std::fmt::Debug for AppendRequest<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppendRequest")
+            .field("row_count", &self.rows().len())
+            .field("field_count", &self.table_descriptor().field_descriptors.len())
+            .finish_non_exhaustive()
+    }
+}
 
 impl<M> Clone for AppendRequest<M> {
     fn clone(&self) -> Self {
@@ -513,7 +665,6 @@ impl<M> AppendRequest<M> {
 ///
 /// Results are returned in completion order. [`Self::request_index`] identifies
 /// the request's original position in the input iterator.
-#[derive(Debug)]
 pub struct AppendResult {
     /// Original index of the corresponding request in the input iterator.
     pub request_index: usize,
@@ -529,6 +680,19 @@ pub struct AppendResult {
     ///
     /// This is zero when the operation did not complete successfully.
     pub successful_bytes_sent: usize,
+}
+
+/// Responses can contain rejected values, stream paths and gRPC metadata.
+impl std::fmt::Debug for AppendResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppendResult")
+            .field("request_index", &self.request_index)
+            .field("response_count", &self.responses.len())
+            .field("success", &self.is_success())
+            .field("total_bytes_sent", &self.total_bytes_sent)
+            .field("successful_bytes_sent", &self.successful_bytes_sent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppendResult {
@@ -791,7 +955,6 @@ where
 struct ConnectionWorkerAppendHandle {
     worker_index: usize,
     request_index: usize,
-    stream_name: String,
     response_rx: oneshot::Receiver<AppendResult>,
 }
 
@@ -800,8 +963,8 @@ impl ConnectionWorkerAppendHandle {
     async fn wait(self) -> Result<AppendResult, BQError> {
         self.response_rx.await.map_err(|err| {
             BQError::TonicStatusError(Status::unavailable(format!(
-                "connection worker response error for worker {} batch {} stream {:?}: {err}",
-                self.worker_index, self.request_index, self.stream_name
+                "connection worker response error for worker {} batch {}: {err}",
+                self.worker_index, self.request_index
             )))
         })
     }
@@ -968,7 +1131,7 @@ async fn ensure_worker_client(state: &ConnectionWorkerState) -> Result<BigQueryW
 /// Executes a single append attempt for a table batch on a worker connection.
 async fn worker_handle_append_once<M>(
     state: Arc<ConnectionWorkerState>,
-    append_request: AppendRequest<M>,
+    append_request: &AppendRequest<M>,
     request_index: usize,
     stream_name: &str,
     proto_schema: ProtoSchema,
@@ -979,19 +1142,16 @@ where
 {
     let mut batch_responses = Vec::new();
 
-    let request_stream = AppendRowsRequestStream::new(append_request, proto_schema, bytes_sent_counter);
+    let request_stream = AppendRowsRequestStream::new(append_request.clone(), proto_schema, bytes_sent_counter);
     let mut request = match StorageApi::new_authorized_request(state.auth.clone(), request_stream).await {
         Ok(request) => request,
-        Err(err) => {
+        Err(_) => {
             warn!(
                 worker_id = state.worker_id,
-                request_index,
-                stream_name = %stream_name,
-                error = %err,
-                "auth error in connection worker"
+                request_index, "auth error in connection worker"
             );
 
-            batch_responses.push(Err(Status::unauthenticated(err.to_string())));
+            batch_responses.push(Err(Status::unauthenticated("Storage Write authentication failed")));
 
             return batch_responses;
         }
@@ -1001,7 +1161,6 @@ where
         warn!(
             worker_id = state.worker_id,
             request_index,
-            stream_name = %stream_name,
             error = %err,
             "failed to add append rows routing metadata"
         );
@@ -1028,7 +1187,12 @@ where
 
             while let Some(response) = streaming_response.next().await {
                 let normalized_response = match response {
-                    Ok(response) => normalize_append_response(response, request_index, stream_name),
+                    Ok(response) => normalize_append_response(
+                        response,
+                        request_index,
+                        batch_responses.len(),
+                        append_request.table_descriptor(),
+                    ),
                     Err(status) => Err(status),
                 };
 
@@ -1036,8 +1200,7 @@ where
                     warn!(
                         worker_id = state.worker_id,
                         request_index,
-                        stream_name = %stream_name,
-                        error = %status,
+                        grpc_code = ?status.code(),
                         "batch append error response"
                     );
                 }
@@ -1045,14 +1208,13 @@ where
                 batch_responses.push(normalized_response);
             }
 
-            ensure_non_empty_batch_responses(&mut batch_responses, request_index, stream_name);
+            ensure_non_empty_batch_responses(&mut batch_responses, request_index);
         }
         Err(status) => {
             warn!(
                 worker_id = state.worker_id,
                 request_index,
-                stream_name = %stream_name,
-                error = %status,
+                grpc_code = ?status.code(),
                 "failed to append batch in connection worker"
             );
 
@@ -1084,7 +1246,7 @@ where
 
         batch_responses = worker_handle_append_once(
             state.clone(),
-            append_request.clone(),
+            &append_request,
             request_index,
             &stream_name,
             proto_schema.clone(),
@@ -1104,7 +1266,6 @@ where
             warn!(
                 worker_id = state.worker_id,
                 request_index,
-                stream_name = %stream_name,
                 attempt = attempt + 1,
                 "resetting worker connection after append stream termination"
             );
@@ -1121,7 +1282,6 @@ where
             warn!(
                 worker_id = state.worker_id,
                 request_index,
-                stream_name = %stream_name,
                 attempt = attempt + 1,
                 max_attempts = MAX_APPEND_RETRY_ATTEMPTS,
                 backoff_ms = backoff.as_millis(),
@@ -1139,7 +1299,6 @@ where
     debug!(
         worker_id = state.worker_id,
         request_index,
-        stream_name = %stream_name,
         total_bytes_sent = byte_counts.total,
         successful_bytes_sent = byte_counts.successful,
         "batch completed in connection worker"
@@ -1339,7 +1498,6 @@ impl ConnectionWorkerSet {
         let inflight_guard = self.inner.inflight_guard(worker_index);
 
         let sender = self.inner.senders[worker_index].clone();
-        let stream_name = append_request.stream_name().to_string();
 
         let (response_tx, response_rx) = oneshot::channel();
         let message = ConnectionWorkerMessage::AppendRows(Box::new(AppendRowsJob {
@@ -1354,7 +1512,6 @@ impl ConnectionWorkerSet {
             warn!(
                 worker_index,
                 request_index,
-                stream_name = %stream_name,
                 error = %err,
                 "failed to send append request to connection worker"
             );
@@ -1367,7 +1524,6 @@ impl ConnectionWorkerSet {
         Ok(ConnectionWorkerAppendHandle {
             worker_index,
             request_index,
-            stream_name,
             response_rx,
         })
     }
@@ -1398,7 +1554,7 @@ impl ConnectionWorkerSet {
                     debug!(worker_index, "invalidated connection worker");
                 }
                 Ok(Err(status)) => {
-                    warn!(error = %status, "failed to invalidate connection worker");
+                    warn!(grpc_code = ?status.code(), "failed to invalidate connection worker");
                 }
                 Err(err) => {
                     warn!(error = %err, "connection worker invalidate task failed");
@@ -1469,10 +1625,8 @@ impl StorageApi {
         stream_name: &StreamName,
         view: WriteStreamView,
     ) -> Result<WriteStream, BQError> {
-        let stream_name_str = stream_name.to_string();
-
         let get_write_stream_request = GetWriteStreamRequest {
-            name: stream_name_str.clone(),
+            name: stream_name.to_string(),
             view: view.into(),
         };
 
@@ -1484,7 +1638,7 @@ impl StorageApi {
             .await
             .map(|resp| resp.into_inner())
             .map_err(|err| {
-                warn!(stream_name = %stream_name_str, error = %err, "failed to fetch write stream metadata");
+                warn!(grpc_code = ?err.code(), "failed to fetch write stream metadata");
                 err.into()
             })
     }
@@ -1559,7 +1713,8 @@ impl StorageApi {
 
     /// Creates an authenticated gRPC request with a precomputed Bearer token.
     fn new_authorized_request_with_bearer_token<T>(bearer_token: String, message: T) -> Result<Request<T>, BQError> {
-        let bearer_value = bearer_token.as_str().try_into()?;
+        let mut bearer_value = MetadataValue::try_from(bearer_token.as_str())?;
+        bearer_value.set_sensitive(true);
 
         let mut request = Request::new(message);
         let meta = request.metadata_mut();
@@ -1570,7 +1725,8 @@ impl StorageApi {
 
     /// Adds the write stream routing metadata required by `AppendRows` RPCs.
     fn add_append_rows_routing_metadata<T>(request: &mut Request<T>, stream_name: &str) -> Result<(), BQError> {
-        let routing_value = format!("write_stream={stream_name}").try_into()?;
+        let mut routing_value = MetadataValue::try_from(format!("write_stream={stream_name}"))?;
+        routing_value.set_sensitive(true);
         request
             .metadata_mut()
             .insert(X_GOOG_REQUEST_PARAMS_HEADER, routing_value);
@@ -1682,7 +1838,7 @@ pub mod test {
     use tonic::{Request, Status};
 
     use crate::google::cloud::bigquery::storage::v1::{
-        append_rows_request, append_rows_response, AppendRowsResponse, RowError,
+        append_rows_request, append_rows_response, row_error::RowErrorCode, AppendRowsResponse, RowError,
     };
     use crate::google::rpc::Status as GoogleRpcStatus;
     use crate::model::dataset::Dataset;
@@ -1691,10 +1847,11 @@ pub mod test {
     use crate::model::table_field_schema::TableFieldSchema;
     use crate::model::table_schema::TableSchema;
     use crate::storage::{
-        classify_batch_responses, ensure_non_empty_batch_responses, is_retryable_append_status,
-        normalize_append_response, should_reset_worker_connection_for_terminal_status, AppendByteCounts, AppendRequest,
-        AppendResult, AppendRowsRequestStream, BatchResponseDecision, ColumnMode, ColumnType, FieldDescriptor,
-        StorageApi, StreamName, TableDescriptor, MAX_BATCH_SIZE_BYTES, MAX_MESSAGE_SIZE_BYTES,
+        append_row_errors, classify_batch_responses, ensure_non_empty_batch_responses, is_retryable_append_status,
+        normalize_append_response, row_error_context, should_reset_worker_connection_for_terminal_status,
+        AppendByteCounts, AppendRequest, AppendResult, AppendRowsRequestStream, BatchResponseDecision, ColumnMode,
+        ColumnType, FieldDescriptor, StorageApi, StreamName, TableDescriptor, MAX_BATCH_SIZE_BYTES,
+        MAX_MESSAGE_SIZE_BYTES,
     };
     use crate::{env_vars, Client};
 
@@ -1821,6 +1978,29 @@ pub mod test {
                 .and_then(|options| options.column_name.as_deref()),
             Some("order-id")
         );
+    }
+
+    #[test]
+    fn append_debug_omits_rows_and_sensitive_metadata() {
+        let batch = AppendRequest::new(
+            StreamName::new_default(
+                "private_project".into(),
+                "private_dataset".into(),
+                "private_table".into(),
+            ),
+            create_test_table_descriptor(),
+            vec!["private_row"],
+            "private_trace".into(),
+        );
+        let mut request =
+            StorageApi::new_authorized_request_with_bearer_token("Bearer private_token".into(), batch).unwrap();
+        StorageApi::add_append_rows_routing_metadata(&mut request, "private_stream").unwrap();
+
+        assert!(request.metadata().get("authorization").unwrap().is_sensitive());
+        assert!(request.metadata().get("x-goog-request-params").unwrap().is_sensitive());
+        let debug = format!("{request:?}");
+        assert!(debug.contains("row_count: 1"));
+        assert!(!debug.contains("private_"));
     }
 
     #[test]
@@ -2047,11 +2227,7 @@ pub mod test {
     fn test_ensure_non_empty_batch_responses_adds_retryable_error_on_empty_stream() {
         let mut batch_responses = Vec::new();
 
-        ensure_non_empty_batch_responses(
-            &mut batch_responses,
-            0,
-            "projects/test/datasets/test/tables/test/streams/_default",
-        );
+        ensure_non_empty_batch_responses(&mut batch_responses, 0);
 
         assert_eq!(batch_responses.len(), 1);
         let err = batch_responses
@@ -2066,11 +2242,7 @@ pub mod test {
     fn test_ensure_non_empty_batch_responses_keeps_existing_responses() {
         let mut batch_responses = vec![Ok(AppendRowsResponse::default())];
 
-        ensure_non_empty_batch_responses(
-            &mut batch_responses,
-            0,
-            "projects/test/datasets/test/tables/test/streams/_default",
-        );
+        ensure_non_empty_batch_responses(&mut batch_responses, 0);
 
         assert_eq!(batch_responses.len(), 1);
         assert!(batch_responses[0].is_ok());
@@ -2167,6 +2339,166 @@ pub mod test {
     }
 
     #[test]
+    fn row_diagnostics_only_identify_known_fields() {
+        let table = create_test_table_descriptor();
+        for (message, reason, field) in [
+            (
+                "Field value of first_name cannot be absent.",
+                Some("required_field"),
+                Some(2),
+            ),
+            (
+                "Timestamp field value is out of range: 123 on field last_update.",
+                Some("timestamp_out_of_range"),
+                Some(4),
+            ),
+            (
+                "Invalid BIGNUMERIC value: test on field unknown.",
+                Some("invalid_bignumeric"),
+                None,
+            ),
+            (
+                "syntax error while parsing object on field first_name.",
+                Some("syntax_error"),
+                None,
+            ),
+            ("unknown message containing first_name", None, None),
+            ("truncated on field ", None, None),
+            ("Invalid NUMERIC value: 1 on field 💡.", Some("invalid_numeric"), None),
+        ] {
+            let (found_reason, found_field) = row_error_context(message, &table);
+            assert_eq!(found_reason, reason);
+            assert_eq!(found_field.map(|field| field.number), field);
+        }
+    }
+
+    #[test]
+    fn column_names_cannot_trigger_transport_retries_or_reconnects() {
+        let mut table = create_test_table_descriptor();
+        table.field_descriptors[0].name = "closing the stream because it has been inactive".into();
+        let response = AppendRowsResponse {
+            response: Some(append_rows_response::Response::Error(GoogleRpcStatus {
+                code: tonic::Code::InvalidArgument as i32,
+                ..Default::default()
+            })),
+            row_errors: vec![RowError {
+                message: format!("Field value of {} cannot be absent.", table.field_descriptors[0].name),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let status = normalize_append_response(response, 0, 0, &table).unwrap_err();
+
+        assert!(status.message().contains(&table.field_descriptors[0].name));
+        assert!(!is_retryable_append_status(&status));
+        assert!(!should_reset_worker_connection_for_terminal_status(&status));
+    }
+
+    #[test]
+    fn append_rejection_reports_bounded_row_context_without_provider_text() {
+        let row = |index, message: &str| RowError {
+            index,
+            code: RowErrorCode::FieldsError as i32,
+            message: message.to_owned(),
+        };
+        let response = AppendRowsResponse {
+            response: Some(append_rows_response::Response::Error(GoogleRpcStatus {
+                code: tonic::Code::InvalidArgument as i32,
+                message: "private status".to_owned(),
+                details: Vec::new(),
+            })),
+            row_errors: vec![
+                row(
+                    7,
+                    "Invalid date value on field 'table_schema.last_update' error: private value",
+                ),
+                row(8, "number overflow parsing 'private value'"),
+                RowError {
+                    code: 12345,
+                    ..row(9, "unrecognized diagnostic")
+                },
+                row(10, "omitted"),
+            ],
+            ..Default::default()
+        };
+
+        let result = normalize_append_response(response, 2, 4, &create_test_table_descriptor());
+        let status = result.as_ref().unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "BigQuery rejected append (request_index=2, wire_request_index=4, reported_row_errors=4) \
+             [row_index=7, code=FIELDS_ERROR, reason=invalid_date, field_number=4, column=\"last_update\"] \
+             [row_index=8, code=FIELDS_ERROR, reason=number_overflow] [row_index=9, code=UNKNOWN]"
+        );
+        assert_eq!(append_row_errors(status), Some((status.message(), 4)));
+        assert_eq!(append_row_errors(&Status::invalid_argument(status.message())), None);
+        assert!(!format!("{status:?}").contains("private"));
+        assert!(!classify_batch_responses(&[result, Err(Status::unavailable("retry"))]).should_retry);
+    }
+
+    #[test]
+    fn append_result_debug_omits_raw_responses() {
+        let response = AppendRowsResponse {
+            write_stream: "private".into(),
+            row_errors: vec![RowError {
+                message: "private".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let result = AppendResult::new(1, vec![Ok(response), Err(Status::invalid_argument("private"))], 100, 0);
+        let debug = format!("{result:?}");
+        assert!(debug.contains("success: false"));
+        assert!(!debug.contains("private"));
+    }
+
+    #[test]
+    fn in_stream_errors_keep_only_recognized_storage_codes() {
+        use super::{storage_error_codes, StorageError, StorageErrorCode, STORAGE_ERROR_TYPE};
+        let detail = prost_types::Any {
+            type_url: format!("private/{STORAGE_ERROR_TYPE}"),
+            value: StorageError {
+                code: StorageErrorCode::SchemaMismatchExtraFields.into(),
+                entity: "private".into(),
+                error_message: "private".into(),
+            }
+            .encode_to_vec(),
+        };
+        let status = GoogleRpcStatus {
+            code: tonic::Code::InvalidArgument.into(),
+            message: "private".into(),
+            details: vec![
+                prost_types::Any {
+                    type_url: "other".into(),
+                    ..detail.clone()
+                },
+                prost_types::Any {
+                    value: vec![0xff],
+                    ..detail.clone()
+                },
+                detail.clone(),
+                detail,
+            ],
+        };
+        for row_errors in [vec![], vec![RowError::default()]] {
+            let response = AppendRowsResponse {
+                response: Some(append_rows_response::Response::Error(status.clone())),
+                row_errors,
+                ..Default::default()
+            };
+            let error = normalize_append_response(response, 0, 0, &create_test_table_descriptor()).unwrap_err();
+            assert_eq!(
+                storage_error_codes(&error),
+                vec![StorageErrorCode::SchemaMismatchExtraFields]
+            );
+            assert!(!error.details().windows(7).any(|s| s == b"private"));
+        }
+    }
+
+    #[test]
     fn test_normalize_append_response_converts_error_and_missing_outcome_to_status() {
         let error_response = AppendRowsResponse {
             updated_schema: None,
@@ -2178,11 +2510,7 @@ pub mod test {
                 details: Vec::new(),
             })),
         };
-        let normalized = normalize_append_response(
-            error_response,
-            0,
-            "projects/test/datasets/test/tables/test/streams/_default",
-        );
+        let normalized = normalize_append_response(error_response, 0, 0, &create_test_table_descriptor());
         let status = normalized.expect_err("expected normalized error");
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.message(), "internal error");
@@ -2193,11 +2521,7 @@ pub mod test {
             write_stream: "projects/test/datasets/test/tables/test/streams/_default".to_string(),
             response: None,
         };
-        let normalized = normalize_append_response(
-            missing_outcome_response,
-            0,
-            "projects/test/datasets/test/tables/test/streams/_default",
-        );
+        let normalized = normalize_append_response(missing_outcome_response, 0, 0, &create_test_table_descriptor());
         let status = normalized.expect_err("expected missing outcome to be error");
         assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(status.message(), "append response missing append_result/error outcome");
