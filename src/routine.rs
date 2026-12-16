@@ -111,9 +111,7 @@ impl RoutineApi {
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(BQError::ResponseError {
-                error: response.json().await?,
-            })
+            Err(crate::process_error(response).await)
         }
     }
 

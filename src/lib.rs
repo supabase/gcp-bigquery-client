@@ -26,14 +26,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use client_builder::ClientBuilder;
-use reqwest::Response;
+use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 use storage::StorageApi;
 use yup_oauth2::ServiceAccountKey;
 
 use crate::auth::Authenticator;
 use crate::dataset::DatasetApi;
-use crate::error::{BQError, NestedResponseError, ResponseError};
+use crate::error::{BQError, ResponseError};
 use crate::job::JobApi;
 use crate::model_api::ModelApi;
 use crate::project::ProjectApi;
@@ -215,39 +215,59 @@ async fn process_response<T: for<'de> Deserialize<'de>>(resp: Response) -> Resul
     if resp.status().is_success() {
         Ok(resp.json().await?)
     } else {
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        Err(response_error(status, &body))
+        Err(process_error(resp).await)
     }
 }
 
-/// A proxy or gateway can return an empty or non-JSON body. Keep the
-/// HTTP status so callers can distinguish terminal failures from overload.
-fn response_error(status: reqwest::StatusCode, body: &[u8]) -> BQError {
-    let code = i64::from(status.as_u16());
-    let mut error = serde_json::from_slice::<ResponseError>(body).unwrap_or_else(|_| ResponseError {
-        error: NestedResponseError {
-            code,
-            errors: Vec::new(),
-            message: status.canonical_reason().unwrap_or_default().into(),
-            status: String::new(),
-        },
-    });
-    error.error.code = code;
-    BQError::ResponseError { error }
+/// Read errors remain transport failures. A complete error envelope is
+/// required before callers can interpret the response as a BigQuery failure.
+async fn process_error(resp: Response) -> BQError {
+    let status = resp.status();
+    match resp.bytes().await {
+        Ok(body) => response_error(status, &body),
+        Err(error) => error.into(),
+    }
+}
+
+fn response_error(status: StatusCode, body: &[u8]) -> BQError {
+    match serde_json::from_slice::<ResponseError>(body) {
+        Ok(mut error) => {
+            error.error.code = i64::from(status.as_u16());
+            BQError::ResponseError { error }
+        }
+        Err(_) => BQError::InvalidResponse { status },
+    }
 }
 
 #[cfg(test)]
 mod response_tests {
-    use super::{response_error, BQError};
-    use reqwest::StatusCode;
+    use super::{response_error, BQError, StatusCode};
 
     #[test]
-    fn response_errors_keep_http_status_without_displaying_the_body() {
+    fn incomplete_error_responses_preserve_only_http_status() {
         for body in [
-            &b"<html>private</html>"[..],
-            br#"{"error":{"code":403,"message":"private"}}"#,
-            br#"{"error":{"code":403,"errors":[{"reason":"accessDenied","message":"private"}]}}"#,
+            &b""[..],
+            b"<html>private</html>",
+            br#"{"error":{"code":404,"message":"private","status":"NOT_FOUND"}}"#,
+            br#"{"error":{"code":404,"errors":[{"reason":"notFound","message":"private"}]}}"#,
+        ] {
+            let error = response_error(StatusCode::NOT_FOUND, body);
+            assert!(matches!(
+                error,
+                BQError::InvalidResponse {
+                    status: StatusCode::NOT_FOUND
+                }
+            ));
+            assert_eq!(error.to_string(), "Incomplete BigQuery HTTP error 404");
+            assert!(!format!("{error:?}").contains("private"));
+        }
+    }
+
+    #[test]
+    fn explicit_empty_fields_are_valid_and_do_not_expose_the_body() {
+        for body in [
+            &br#"{"error":{"code":403,"message":"private","errors":[]}}"#[..],
+            br#"{"error":{"code":403,"message":"","errors":[{"reason":"accessDenied","message":"private"}]}}"#,
         ] {
             let error = response_error(StatusCode::FORBIDDEN, body);
             assert_eq!(error.to_string(), "BigQuery HTTP error 403");
@@ -256,9 +276,6 @@ mod response_tests {
             };
             assert_eq!(error.error.code, 403);
             assert!(!format!("{error:?}").contains("private"));
-            if body.starts_with(b"<") {
-                assert!(!error.error.message.contains("private"));
-            }
         }
     }
 }
