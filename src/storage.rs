@@ -32,7 +32,10 @@ use tonic::{
 };
 use tracing::{debug, warn};
 
-use crate::google::cloud::bigquery::storage::v1::{GetWriteStreamRequest, ProtoRows, WriteStream, WriteStreamView};
+use crate::google::cloud::bigquery::storage::v1::{
+    storage_error::StorageErrorCode, GetWriteStreamRequest, ProtoRows, StorageError, WriteStream, WriteStreamView,
+};
+use crate::google::rpc::Status as GoogleRpcStatus;
 use crate::{
     auth::Authenticator,
     error::BQError,
@@ -239,6 +242,60 @@ pub fn append_row_errors(status: &Status) -> Option<(&str, usize)> {
     Some((status.message(), count))
 }
 
+const STORAGE_ERROR_TYPE: &str = "google.cloud.bigquery.storage.v1.StorageError";
+
+/// Extracts distinct, known Storage Write codes in server order.
+fn known_storage_codes(status: &GoogleRpcStatus) -> Vec<StorageErrorCode> {
+    let mut codes = Vec::new();
+    for code in status
+        .details
+        .iter()
+        .filter(|detail| detail.type_url.rsplit('/').next() == Some(STORAGE_ERROR_TYPE))
+        .filter_map(|detail| StorageError::decode(detail.value.as_slice()).ok())
+        .filter_map(|error| StorageErrorCode::try_from(error.code).ok())
+    {
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes
+}
+
+/// Returns recognized Storage Write codes from a transport or in-stream error.
+/// Free-form messages, entities and unrecognized details are excluded.
+pub fn storage_error_codes(status: &Status) -> Vec<StorageErrorCode> {
+    GoogleRpcStatus::decode(status.details())
+        .map(|rpc| known_storage_codes(&rpc))
+        .unwrap_or_default()
+}
+
+/// Retain typed codes in the same format as gRPC trailers. Rebuilding the
+/// details avoids copying provider messages, entity paths or arbitrary Any data.
+fn append_status(status: &GoogleRpcStatus, message: String) -> Status {
+    let code = Code::from_i32(status.code);
+    let codes = known_storage_codes(status);
+    if codes.is_empty() {
+        return Status::new(code, message);
+    }
+    let details = codes
+        .into_iter()
+        .map(|code| prost_types::Any {
+            type_url: format!("type.googleapis.com/{STORAGE_ERROR_TYPE}"),
+            value: StorageError {
+                code: code.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        })
+        .collect();
+    let rpc = GoogleRpcStatus {
+        code: status.code,
+        details,
+        ..Default::default()
+    };
+    Status::with_details(code, message, rpc.encode_to_vec().into())
+}
+
 /// Normalizes a single append response message to success or request-level error.
 ///
 /// The Storage Write API models per-request failures in the response `oneof` as `error`.
@@ -252,13 +309,12 @@ fn normalize_append_response(
     match response.response.as_ref() {
         Some(append_rows_response::Response::AppendResult(_)) => Ok(response),
         Some(append_rows_response::Response::Error(status)) => {
-            let code = Code::from_i32(status.code);
             if response.row_errors.is_empty() {
-                return Err(Status::new(code, status.message.clone()));
+                return Err(append_status(status, status.message.clone()));
             }
 
             let message = row_error_summary(&response.row_errors, request_index, wire_request_index, table);
-            let mut rejection = Status::new(code, message);
+            let mut rejection = append_status(status, message);
             rejection.set_source(Arc::new(ReportedRowErrors(response.row_errors.len())));
             Err(rejection)
         }
@@ -1077,15 +1133,13 @@ where
     let request_stream = AppendRowsRequestStream::new(append_request.clone(), proto_schema, bytes_sent_counter);
     let mut request = match StorageApi::new_authorized_request(state.auth.clone(), request_stream).await {
         Ok(request) => request,
-        Err(err) => {
+        Err(_) => {
             warn!(
                 worker_id = state.worker_id,
-                request_index,
-                error = %err,
-                "auth error in connection worker"
+                request_index, "auth error in connection worker"
             );
 
-            batch_responses.push(Err(Status::unauthenticated(err.to_string())));
+            batch_responses.push(Err(Status::unauthenticated("Storage Write authentication failed")));
 
             return batch_responses;
         }
@@ -1134,7 +1188,7 @@ where
                     warn!(
                         worker_id = state.worker_id,
                         request_index,
-                        error = %status,
+                        grpc_code = ?status.code(),
                         "batch append error response"
                     );
                 }
@@ -1148,7 +1202,7 @@ where
             warn!(
                 worker_id = state.worker_id,
                 request_index,
-                error = %status,
+                grpc_code = ?status.code(),
                 "failed to append batch in connection worker"
             );
 
@@ -1488,7 +1542,7 @@ impl ConnectionWorkerSet {
                     debug!(worker_index, "invalidated connection worker");
                 }
                 Ok(Err(status)) => {
-                    warn!(error = %status, "failed to invalidate connection worker");
+                    warn!(grpc_code = ?status.code(), "failed to invalidate connection worker");
                 }
                 Err(err) => {
                     warn!(error = %err, "connection worker invalidate task failed");
@@ -1559,10 +1613,8 @@ impl StorageApi {
         stream_name: &StreamName,
         view: WriteStreamView,
     ) -> Result<WriteStream, BQError> {
-        let stream_name_str = stream_name.to_string();
-
         let get_write_stream_request = GetWriteStreamRequest {
-            name: stream_name_str.clone(),
+            name: stream_name.to_string(),
             view: view.into(),
         };
 
@@ -1574,7 +1626,7 @@ impl StorageApi {
             .await
             .map(|resp| resp.into_inner())
             .map_err(|err| {
-                warn!(stream_name = %stream_name_str, error = %err, "failed to fetch write stream metadata");
+                warn!(grpc_code = ?err.code(), "failed to fetch write stream metadata");
                 err.into()
             })
     }
@@ -2373,6 +2425,49 @@ pub mod test {
         assert_eq!(append_row_errors(&Status::invalid_argument(status.message())), None);
         assert!(!format!("{status:?}").contains("private"));
         assert!(!classify_batch_responses(&[result, Err(Status::unavailable("retry"))]).should_retry);
+    }
+
+    #[test]
+    fn in_stream_errors_keep_only_recognized_storage_codes() {
+        use super::{storage_error_codes, StorageError, StorageErrorCode, STORAGE_ERROR_TYPE};
+        let detail = prost_types::Any {
+            type_url: format!("private/{STORAGE_ERROR_TYPE}"),
+            value: StorageError {
+                code: StorageErrorCode::SchemaMismatchExtraFields.into(),
+                entity: "private".into(),
+                error_message: "private".into(),
+            }
+            .encode_to_vec(),
+        };
+        let status = GoogleRpcStatus {
+            code: tonic::Code::InvalidArgument.into(),
+            message: "private".into(),
+            details: vec![
+                prost_types::Any {
+                    type_url: "other".into(),
+                    ..detail.clone()
+                },
+                prost_types::Any {
+                    value: vec![0xff],
+                    ..detail.clone()
+                },
+                detail.clone(),
+                detail,
+            ],
+        };
+        for row_errors in [vec![], vec![RowError::default()]] {
+            let response = AppendRowsResponse {
+                response: Some(append_rows_response::Response::Error(status.clone())),
+                row_errors,
+                ..Default::default()
+            };
+            let error = normalize_append_response(response, 0, 0, &create_test_table_descriptor()).unwrap_err();
+            assert_eq!(
+                storage_error_codes(&error),
+                vec![StorageErrorCode::SchemaMismatchExtraFields]
+            );
+            assert!(!error.details().windows(7).any(|s| s == b"private"));
+        }
     }
 
     #[test]
