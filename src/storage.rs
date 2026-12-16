@@ -108,6 +108,8 @@ fn is_retryable_append_status(status: &Status) -> bool {
         | Code::Cancelled
         | Code::DeadlineExceeded
         | Code::ResourceExhausted => true,
+        // A column name can contain a transport or stream-close phrase.
+        _ if append_row_errors(status).is_some() => false,
         Code::Unknown => {
             let message = status.message().to_lowercase();
 
@@ -142,6 +144,7 @@ fn should_reset_worker_connection_for_terminal_status(status: &Status) -> bool {
         | Code::Cancelled
         | Code::DeadlineExceeded
         | Code::Unknown => true,
+        _ if append_row_errors(status).is_some() => false,
         _ => is_retryable_stream_close_message(status.message()),
     }
 }
@@ -153,9 +156,12 @@ struct BatchResponseDecision {
     should_reset_connection: bool,
 }
 
-/// Recognizes common Storage Write diagnostics. Only fixed labels and schema
-/// field numbers may reach logs, since the text can contain rejected values.
-fn row_error_context(message: &str, table: &TableDescriptor) -> (Option<&'static str>, Option<u32>) {
+/// Resolves a field against the writer schema so diagnostics never copy
+/// text from a provider message that may contain rejected values.
+fn row_error_context<'a>(
+    message: &str,
+    table: &'a TableDescriptor,
+) -> (Option<&'static str>, Option<&'a FieldDescriptor>) {
     // Match only the structural part of known messages. An invalid value
     // can itself contain a string like "on field name".
     let (reason, name) = if let Some(rest) = message.strip_prefix("Field value of ") {
@@ -186,15 +192,8 @@ fn row_error_context(message: &str, table: &TableDescriptor) -> (Option<&'static
         (reason, name)
     };
 
-    let number = name.and_then(|name| {
-        table
-            .field_descriptors
-            .iter()
-            .find(|field| field.name == name)
-            .map(|field| field.number)
-    });
-
-    (Some(reason), number)
+    let field = name.and_then(|name| table.field_descriptors.iter().find(|field| field.name == name));
+    (Some(reason), field)
 }
 
 /// Summarizes an append rejection without exposing the status or row messages.
@@ -213,12 +212,12 @@ fn row_error_summary(
     for error in errors.iter().take(MAX_REPORTED_ROW_ERRORS) {
         let code = RowErrorCode::try_from(error.code).map_or("UNKNOWN", |code| code.as_str_name());
         let _ = write!(summary, " [row_index={}, code={code}", error.index);
-        let (reason, field_number) = row_error_context(&error.message, table);
+        let (reason, field) = row_error_context(&error.message, table);
         if let Some(reason) = reason {
             let _ = write!(summary, ", reason={reason}");
         }
-        if let Some(number) = field_number {
-            let _ = write!(summary, ", field_number={number}");
+        if let Some(field) = field {
+            let _ = write!(summary, ", field_number={}, column={:?}", field.number, field.name);
         }
         summary.push(']');
     }
@@ -2303,8 +2302,33 @@ pub mod test {
             ("truncated on field ", None, None),
             ("Invalid NUMERIC value: 1 on field 💡.", Some("invalid_numeric"), None),
         ] {
-            assert_eq!(row_error_context(message, &table), (reason, field));
+            let (found_reason, found_field) = row_error_context(message, &table);
+            assert_eq!(found_reason, reason);
+            assert_eq!(found_field.map(|field| field.number), field);
         }
+    }
+
+    #[test]
+    fn column_names_cannot_trigger_transport_retries_or_reconnects() {
+        let mut table = create_test_table_descriptor();
+        table.field_descriptors[0].name = "closing the stream because it has been inactive".into();
+        let response = AppendRowsResponse {
+            response: Some(append_rows_response::Response::Error(GoogleRpcStatus {
+                code: tonic::Code::InvalidArgument as i32,
+                ..Default::default()
+            })),
+            row_errors: vec![RowError {
+                message: format!("Field value of {} cannot be absent.", table.field_descriptors[0].name),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let status = normalize_append_response(response, 0, 0, &table).unwrap_err();
+
+        assert!(status.message().contains(&table.field_descriptors[0].name));
+        assert!(!is_retryable_append_status(&status));
+        assert!(!should_reset_worker_connection_for_terminal_status(&status));
     }
 
     #[test]
@@ -2342,7 +2366,7 @@ pub mod test {
         assert_eq!(
             status.message(),
             "BigQuery rejected append (request_index=2, wire_request_index=4, reported_row_errors=4) \
-             [row_index=7, code=FIELDS_ERROR, reason=invalid_date, field_number=4] \
+             [row_index=7, code=FIELDS_ERROR, reason=invalid_date, field_number=4, column=\"last_update\"] \
              [row_index=8, code=FIELDS_ERROR, reason=number_overflow] [row_index=9, code=UNKNOWN]"
         );
         assert_eq!(append_row_errors(status), Some((status.message(), 4)));
