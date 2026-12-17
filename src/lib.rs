@@ -230,12 +230,12 @@ async fn process_error(resp: Response) -> BQError {
 }
 
 fn response_error(status: StatusCode, body: &[u8]) -> BQError {
+    // A proxy can rewrite the status while forwarding an upstream body.
+    // Mixing the two can turn a backend error into a missing resource or
+    // authorize replay of a job whose outcome is unknown.
     match serde_json::from_slice::<ResponseError>(body) {
-        Ok(mut error) => {
-            error.error.code = i64::from(status.as_u16());
-            BQError::ResponseError { error }
-        }
-        Err(_) => BQError::InvalidResponse { status },
+        Ok(error) if error.error.code == i64::from(status.as_u16()) => BQError::ResponseError { error },
+        _ => BQError::InvalidResponse { status },
     }
 }
 
@@ -260,6 +260,23 @@ mod response_tests {
             ));
             assert_eq!(error.to_string(), "Incomplete BigQuery HTTP error 404");
             assert!(!format!("{error:?}").contains("private"));
+        }
+    }
+
+    #[test]
+    fn conflicting_error_codes_cannot_confirm_resource_or_job_state() {
+        for (status, code, reason) in [
+            (StatusCode::NOT_FOUND, 503, "backendError"),
+            (StatusCode::SERVICE_UNAVAILABLE, 404, "notFound"),
+            (StatusCode::BAD_REQUEST, 503, "streamingDataUnavailable"),
+        ] {
+            let body = serde_json::json!({
+                "error": {"code": code, "message": "private", "errors": [{"reason": reason}]}
+            });
+
+            let error = response_error(status, &serde_json::to_vec(&body).unwrap());
+
+            assert!(matches!(error, BQError::InvalidResponse { status: actual } if actual == status));
         }
     }
 
