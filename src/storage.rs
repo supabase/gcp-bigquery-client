@@ -9,6 +9,7 @@ use futures::StreamExt;
 use pin_project::pin_project;
 use prost::Message;
 use prost_types::field_descriptor_proto::{Label, Type};
+use rand::random_range;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -372,29 +373,42 @@ fn classify_batch_responses(batch_responses: &[Result<AppendRowsResponse, Status
     }
 }
 
-/// Calculates exponential backoff for append retries.
+/// Keep the existing base delays and add fresh jitter to spread retries
+/// across workers recovering from a shared connection or quota failure.
+/// See <https://cloud.google.com/bigquery/docs/reliability-intro#retry_failed_api_requests>.
 fn calculate_append_retry_backoff(attempt: u32) -> Duration {
-    let exponential = INITIAL_APPEND_RETRY_BACKOFF_MS
+    let base = INITIAL_APPEND_RETRY_BACKOFF_MS
         .saturating_mul(1u64 << attempt.min(10))
         .min(MAX_APPEND_RETRY_BACKOFF_MS);
 
-    Duration::from_millis(exponential)
+    let jitter = random_range(0..=base.min(1_000));
+    Duration::from_millis((base + jitter).min(MAX_APPEND_RETRY_BACKOFF_MS))
 }
 
-/// Ensures a batch has at least one append response.
-///
-/// A successfully started append RPC that yields no stream messages is an anomalous condition
-/// and must be treated as a request failure rather than a successful append.
-fn ensure_non_empty_batch_responses(
-    batch_responses: &mut Vec<Result<AppendRowsResponse, Status>>,
+/// A bidirectional RPC can end before the sender emits the last chunk or
+/// before all its responses arrive. Only the final chunk publishes the
+/// expected response count, so a successful prefix cannot confirm a batch.
+/// See <https://cloud.google.com/bigquery/docs/reference/storage/rpc/google.cloud.bigquery.storage.v1#appendrows>.
+#[derive(Default, Debug)]
+struct AppendProgress {
+    bytes_sent: AtomicUsize,
+    expected_responses: AtomicUsize,
+}
+
+/// Preserve explicit failures and the retry decisions they carry.
+fn check_append_responses(
+    responses: &mut Vec<Result<AppendRowsResponse, Status>>,
+    expected: usize,
     request_index: usize,
 ) {
-    if batch_responses.is_empty() {
-        warn!(request_index, "append response stream ended without responses");
-
-        batch_responses.push(Err(Status::unavailable(
-            "append response stream ended without responses",
-        )));
+    if responses.is_empty() || (responses.len() != expected && responses_are_successful(responses)) {
+        warn!(
+            request_index,
+            expected,
+            received = responses.len(),
+            "incomplete append response stream"
+        );
+        responses.push(Err(Status::unavailable("incomplete append response stream")));
     }
 }
 
@@ -723,18 +737,19 @@ impl AppendResult {
 
 /// Returns whether every append response completed successfully.
 fn responses_are_successful(responses: &[Result<AppendRowsResponse, Status>]) -> bool {
-    responses.iter().all(|result| {
-        let response = match result {
-            Ok(response) => response,
-            Err(_) => return false,
-        };
+    !responses.is_empty()
+        && responses.iter().all(|result| {
+            let response = match result {
+                Ok(response) => response,
+                Err(_) => return false,
+            };
 
-        response.row_errors.is_empty()
-            && matches!(
-                response.response.as_ref(),
-                Some(append_rows_response::Response::AppendResult(_))
-            )
-    })
+            response.row_errors.is_empty()
+                && matches!(
+                    response.response.as_ref(),
+                    Some(append_rows_response::Response::AppendResult(_))
+                )
+        })
 }
 
 /// Tracks attempted and successful request bytes across append retries.
@@ -847,8 +862,8 @@ struct AppendRowsRequestStream<M> {
     /// A batch targets one table and uses one schema, so the schema is included
     /// only in its first request.
     include_schema_next: bool,
-    /// Shared atomic counter for tracking total bytes sent across all requests in this stream.
-    bytes_sent_counter: Arc<AtomicUsize>,
+    requests_sent: usize,
+    progress: Arc<AppendProgress>,
 }
 
 impl<M> AppendRowsRequestStream<M> {
@@ -857,13 +872,14 @@ impl<M> AppendRowsRequestStream<M> {
     /// Initializes the stream with all necessary metadata for generating
     /// properly formatted append requests. The schema is included only
     /// in the first request of the stream.
-    fn new(append_request: AppendRequest<M>, proto_schema: ProtoSchema, bytes_sent_counter: Arc<AtomicUsize>) -> Self {
+    fn new(append_request: AppendRequest<M>, proto_schema: ProtoSchema, progress: Arc<AppendProgress>) -> Self {
         Self {
             append_request,
             proto_schema,
             current_index: 0,
             include_schema_next: true,
-            bytes_sent_counter,
+            requests_sent: 0,
+            progress,
         }
     }
 }
@@ -938,9 +954,16 @@ where
 
         // Track the complete encoded request size.
         let request_bytes = append_rows_request.encoded_len();
-        this.bytes_sent_counter.fetch_add(request_bytes, Ordering::Relaxed);
+        this.progress.bytes_sent.fetch_add(request_bytes, Ordering::Relaxed);
 
         *this.current_index += processed_count;
+        *this.requests_sent += 1;
+        if *this.current_index == rows.len() {
+            this.progress
+                .expected_responses
+                .store(*this.requests_sent, Ordering::Release);
+        }
+
         // Send the schema only in the first request for this batch.
         if *this.include_schema_next {
             *this.include_schema_next = false;
@@ -1135,14 +1158,14 @@ async fn worker_handle_append_once<M>(
     request_index: usize,
     stream_name: &str,
     proto_schema: ProtoSchema,
-    bytes_sent_counter: Arc<AtomicUsize>,
+    progress: Arc<AppendProgress>,
 ) -> WorkerAppendResult
 where
     M: Message + 'static,
 {
     let mut batch_responses = Vec::new();
 
-    let request_stream = AppendRowsRequestStream::new(append_request.clone(), proto_schema, bytes_sent_counter);
+    let request_stream = AppendRowsRequestStream::new(append_request.clone(), proto_schema, progress);
     let mut request = match StorageApi::new_authorized_request(state.auth.clone(), request_stream).await {
         Ok(request) => request,
         Err(_) => {
@@ -1207,8 +1230,6 @@ where
 
                 batch_responses.push(normalized_response);
             }
-
-            ensure_non_empty_batch_responses(&mut batch_responses, request_index);
         }
         Err(status) => {
             warn!(
@@ -1242,7 +1263,7 @@ where
 
     for attempt in 0..MAX_APPEND_RETRY_ATTEMPTS {
         batch_responses.clear();
-        let attempt_bytes_sent_counter = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(AppendProgress::default());
 
         batch_responses = worker_handle_append_once(
             state.clone(),
@@ -1250,11 +1271,16 @@ where
             request_index,
             &stream_name,
             proto_schema.clone(),
-            attempt_bytes_sent_counter.clone(),
+            progress.clone(),
         )
         .await;
 
-        let attempt_bytes_sent = attempt_bytes_sent_counter.load(Ordering::Relaxed);
+        check_append_responses(
+            &mut batch_responses,
+            progress.expected_responses.load(Ordering::Acquire),
+            request_index,
+        );
+        let attempt_bytes_sent = progress.bytes_sent.load(Ordering::Relaxed);
         byte_counts.record_attempt(&batch_responses, attempt_bytes_sent);
 
         // Decide whether the batch should be retried and whether its connection
@@ -1830,10 +1856,7 @@ impl StorageApi {
 pub mod test {
     use futures::StreamExt;
     use prost::Message;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+    use std::sync::{atomic::Ordering, Arc};
     use std::time::{Duration, SystemTime};
     use tonic::{Request, Status};
 
@@ -1847,11 +1870,11 @@ pub mod test {
     use crate::model::table_field_schema::TableFieldSchema;
     use crate::model::table_schema::TableSchema;
     use crate::storage::{
-        append_row_errors, classify_batch_responses, ensure_non_empty_batch_responses, is_retryable_append_status,
-        normalize_append_response, row_error_context, should_reset_worker_connection_for_terminal_status,
-        AppendByteCounts, AppendRequest, AppendResult, AppendRowsRequestStream, BatchResponseDecision, ColumnMode,
-        ColumnType, FieldDescriptor, StorageApi, StreamName, TableDescriptor, MAX_BATCH_SIZE_BYTES,
-        MAX_MESSAGE_SIZE_BYTES,
+        append_row_errors, calculate_append_retry_backoff, check_append_responses, classify_batch_responses,
+        is_retryable_append_status, normalize_append_response, row_error_context,
+        should_reset_worker_connection_for_terminal_status, AppendByteCounts, AppendProgress, AppendRequest,
+        AppendResult, AppendRowsRequestStream, BatchResponseDecision, ColumnMode, ColumnType, FieldDescriptor,
+        StorageApi, StreamName, TableDescriptor, MAX_BATCH_SIZE_BYTES, MAX_MESSAGE_SIZE_BYTES,
     };
     use crate::{env_vars, Client};
 
@@ -2049,15 +2072,17 @@ pub mod test {
             .collect();
         let append_request =
             AppendRequest::new(stream_name, table_descriptor.clone(), rows, "test-trace-id".to_owned());
-        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(AppendProgress::default());
         let mut request_stream = AppendRowsRequestStream::new(
             append_request,
             StorageApi::create_proto_schema(&table_descriptor),
-            bytes_sent.clone(),
+            progress.clone(),
         );
 
         let first_request = request_stream.next().await.expect("first request should exist");
+        assert_eq!(progress.expected_responses.load(Ordering::Acquire), 0);
         let second_request = request_stream.next().await.expect("second request should exist");
+        assert_eq!(progress.expected_responses.load(Ordering::Acquire), 2);
         assert!(request_stream.next().await.is_none());
 
         let first_request_size = first_request.encoded_len();
@@ -2065,7 +2090,7 @@ pub mod test {
         assert!(first_request_size < MAX_MESSAGE_SIZE_BYTES);
         assert!(second_request_size < MAX_MESSAGE_SIZE_BYTES);
         assert_eq!(
-            bytes_sent.load(Ordering::Relaxed),
+            progress.bytes_sent.load(Ordering::Relaxed),
             first_request_size + second_request_size
         );
 
@@ -2224,28 +2249,45 @@ pub mod test {
     }
 
     #[test]
-    fn test_ensure_non_empty_batch_responses_adds_retryable_error_on_empty_stream() {
-        let mut batch_responses = Vec::new();
-
-        ensure_non_empty_batch_responses(&mut batch_responses, 0);
-
-        assert_eq!(batch_responses.len(), 1);
-        let err = batch_responses
-            .pop()
-            .expect("missing inserted error")
-            .expect_err("expected request error");
-        assert_eq!(err.code(), tonic::Code::Unavailable);
-        assert_eq!(err.message(), "append response stream ended without responses");
+    fn append_backoff_preserves_base_delay_and_caps_jitter() {
+        for (attempt, min, max) in [
+            (0, 500, 1000),
+            (1, 1000, 2000),
+            (6, 32_000, 33_000),
+            (7, 60_000, 60_000),
+            (u32::MAX, 60_000, 60_000),
+        ] {
+            let delay = calculate_append_retry_backoff(attempt);
+            assert!((Duration::from_millis(min)..=Duration::from_millis(max)).contains(&delay));
+        }
     }
 
     #[test]
-    fn test_ensure_non_empty_batch_responses_keeps_existing_responses() {
-        let mut batch_responses = vec![Ok(AppendRowsResponse::default())];
+    fn append_success_requires_one_acknowledgement_per_chunk() {
+        let ack = || {
+            Ok(AppendRowsResponse {
+                response: Some(append_rows_response::Response::AppendResult(Default::default())),
+                ..Default::default()
+            })
+        };
 
-        ensure_non_empty_batch_responses(&mut batch_responses, 0);
+        for (expected, received) in [(0, 0), (1, 0), (0, 1), (2, 1), (1, 2)] {
+            let mut responses = vec![ack(); received];
+            check_append_responses(&mut responses, expected, 0);
 
-        assert_eq!(batch_responses.len(), 1);
-        assert!(batch_responses[0].is_ok());
+            let decision = classify_batch_responses(&responses);
+            assert!(decision.should_retry && decision.should_reset_connection);
+            assert!(!AppendResult::new(0, responses, 10, 0).is_success());
+        }
+
+        let mut complete = vec![ack(), ack()];
+        check_append_responses(&mut complete, 2, 0);
+        assert!(AppendResult::new(0, complete, 10, 10).is_success());
+
+        let mut rejected = vec![ack(), Err(Status::invalid_argument("rejected"))];
+        check_append_responses(&mut rejected, 3, 0);
+        assert_eq!(rejected.len(), 2);
+        assert!(!classify_batch_responses(&rejected).should_retry);
     }
 
     #[test]

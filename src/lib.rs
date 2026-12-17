@@ -212,21 +212,17 @@ pub(crate) fn urlencode<T: AsRef<str>>(s: T) -> String {
 }
 
 async fn process_response<T: for<'de> Deserialize<'de>>(resp: Response) -> Result<T, BQError> {
-    if resp.status().is_success() {
-        Ok(resp.json().await?)
-    } else {
-        Err(process_error(resp).await)
-    }
+    Ok(check_response(resp).await?.json().await?)
 }
 
-/// Read errors remain transport failures. A complete error envelope is
-/// required before callers can interpret the response as a BigQuery failure.
-async fn process_error(resp: Response) -> BQError {
+/// Validate the same error envelope for JSON responses and bodyless deletes.
+async fn check_response(resp: Response) -> Result<Response, BQError> {
     let status = resp.status();
-    match resp.bytes().await {
-        Ok(body) => response_error(status, &body),
-        Err(error) => error.into(),
+    if status.is_success() {
+        return Ok(resp);
     }
+
+    Err(response_error(status, &resp.bytes().await?))
 }
 
 fn response_error(status: StatusCode, body: &[u8]) -> BQError {

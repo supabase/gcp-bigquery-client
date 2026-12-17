@@ -178,11 +178,8 @@ impl DatasetApi {
             .build()?;
         let response = self.client.execute(request).await?;
 
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(crate::process_error(response).await)
-        }
+        crate::check_response(response).await?;
+        Ok(())
     }
 
     /// Deletes the dataset specified by the datasetId value and returns true or returs false when

@@ -108,11 +108,8 @@ impl RoutineApi {
         let request = self.client.delete(req_url).bearer_auth(access_token).build()?;
         let response = self.client.execute(request).await?;
 
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(crate::process_error(response).await)
-        }
+        crate::check_response(response).await?;
+        Ok(())
     }
 
     /// Gets the specified routine resource by routine ID.
