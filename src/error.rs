@@ -1,5 +1,6 @@
 //! List of the BigQuery errors supported by this crate.
 
+use reqwest::StatusCode;
 use std::{collections::HashMap, fmt};
 use tokio::sync::AcquireError;
 use tonic::{metadata::errors::InvalidMetadataValue, Status};
@@ -36,6 +37,11 @@ pub enum BQError {
 
     #[error("BigQuery HTTP request failed")]
     RequestError(#[from] reqwest::Error),
+
+    /// The server did not return a complete BigQuery error envelope.
+    /// A gateway's HTTP status alone cannot establish that a resource is absent.
+    #[error("Incomplete BigQuery HTTP error {}", .status.as_u16())]
+    InvalidResponse { status: StatusCode },
 
     #[error("BigQuery HTTP error {}", error.error.code)]
     ResponseError { error: ResponseError },
@@ -92,9 +98,7 @@ pub struct ResponseError {
 #[derive(Deserialize)]
 pub struct NestedResponseError {
     pub code: i64,
-    #[serde(default)]
     pub errors: Vec<HashMap<String, String>>,
-    #[serde(default)]
     pub message: String,
     #[serde(default)]
     pub status: String,

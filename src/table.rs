@@ -82,13 +82,8 @@ impl TableApi {
 
         let response = self.client.execute(request).await?;
 
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(BQError::ResponseError {
-                error: response.json().await?,
-            })
-        }
+        crate::check_response(response).await?;
+        Ok(())
     }
 
     pub async fn delete_if_exists(&self, project_id: &str, dataset_id: &str, table_id: &str) -> bool {

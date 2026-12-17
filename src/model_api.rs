@@ -81,13 +81,8 @@ impl ModelApi {
         let request = self.client.delete(req_url).bearer_auth(access_token).build()?;
         let response = self.client.execute(request).await?;
 
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(BQError::ResponseError {
-                error: response.json().await?,
-            })
-        }
+        crate::check_response(response).await?;
+        Ok(())
     }
 
     /// Gets the specified model resource by model ID.
